@@ -170,6 +170,39 @@ public class InstallMojo
         return properties.getProperty( artifactKey + "/" + key );
     }
 
+    private static String artifactKey( Artifact artifact )
+    {
+        return artifact.getGroupId() + ":" + artifact.getArtifactId() + ":" + artifact.getExtension() + ":"
+            + artifact.getClassifier();
+    }
+
+    /**
+     * Parses a list of {@code groupId:artifactId:extension[:classifier]:version} coordinates separated by
+     * {@code ;}, where the version may be empty.
+     */
+    static List<Artifact> parseArtifactList( String value )
+    {
+        List<Artifact> artifacts = new ArrayList<>();
+        if ( value == null )
+        {
+            return artifacts;
+        }
+        for ( String item : value.split( ";" ) )
+        {
+            String[] tokens = item.split( ":", -1 );
+            if ( tokens.length == 4 )
+            {
+                artifacts.add( new DefaultArtifact( tokens[0], tokens[1], tokens[2], "", tokens[3] ) );
+            }
+            else if ( tokens.length == 5 )
+            {
+                String version = tokens[4].isEmpty() ? null : tokens[4];
+                artifacts.add( new DefaultArtifact( tokens[0], tokens[1], tokens[2], tokens[3], version ) );
+            }
+        }
+        return artifacts;
+    }
+
     private void deployArtifact( Artifact artifact, String type, Model model )
         throws MojoExecutionException
     {
@@ -177,13 +210,35 @@ public class InstallMojo
         request.setArtifact( artifact );
         request.addProperty( "type", type );
         request.addProperty( "requiresJava", getProjectProperty( artifact, "compilerTarget" ) );
+        // An attached shaded artifact has its own key, the main artifact and
+        // its POM share the key of the main artifact
+        String classifier = artifact.getClassifier();
+        String suffix = classifier == null || classifier.isEmpty() ? "" : "." + classifier;
+        String bundledArtifacts = getProjectProperty( artifact, "bundledArtifacts" + suffix );
+        if ( !"pom".equals( artifact.getExtension() ) )
+        {
+            request.addProperty( "bundledArtifacts", bundledArtifacts );
+        }
+        Set<String> bundledKeys = new LinkedHashSet<>();
+        for ( Artifact bundled : parseArtifactList( bundledArtifacts ) )
+        {
+            bundledKeys.add( artifactKey( bundled ) );
+        }
 
+        Set<String> dependencyKeys = new LinkedHashSet<>();
         for ( Dependency dependency : model.getDependencies() )
         {
             String scope = dependency.getScope();
             if ( scope == null || "compile".equals( scope ) || "runtime".equals( scope ) )
             {
                 Artifact dependencyArtifact = Utils.dependencyArtifact( repoSession, dependency );
+
+                // Bundled dependencies are not needed at runtime
+                if ( bundledKeys.contains( artifactKey( dependencyArtifact ) ) )
+                {
+                    logger.debug( "Dropping dependency {} of {}: it is bundled", dependencyArtifact, artifact );
+                    continue;
+                }
 
                 List<Artifact> exclusions = new ArrayList<>();
                 for ( Exclusion e : dependency.getExclusions() )
@@ -192,6 +247,16 @@ public class InstallMojo
                 }
 
                 request.addDependency( dependencyArtifact, dependency.isOptional(), exclusions );
+                dependencyKeys.add( artifactKey( dependencyArtifact ) );
+            }
+        }
+
+        // Dependencies of bundled artifacts that are not bundled themselves
+        for ( Artifact promoted : parseArtifactList( getProjectProperty( artifact, "promotedArtifacts" + suffix ) ) )
+        {
+            if ( dependencyKeys.add( artifactKey( promoted ) ) )
+            {
+                request.addDependency( promoted );
             }
         }
 
