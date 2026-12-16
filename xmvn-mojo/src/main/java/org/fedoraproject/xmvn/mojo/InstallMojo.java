@@ -17,16 +17,21 @@ package org.fedoraproject.xmvn.mojo;
 
 import io.kojan.xml.XMLException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Properties;
+import java.util.Set;
 import javax.inject.Inject;
 import org.apache.maven.api.DependencyCoordinates;
 import org.apache.maven.api.ProducedArtifact;
 import org.apache.maven.api.Project;
 import org.apache.maven.api.Session;
 import org.apache.maven.api.model.Exclusion;
-import org.apache.maven.api.model.Model;
 import org.apache.maven.api.services.ArtifactManager;
 import org.apache.maven.api.services.DependencyCoordinatesFactory;
 import org.apache.maven.api.services.ProjectManager;
@@ -121,12 +126,117 @@ public class InstallMojo extends AbstractMojo {
         }
     }
 
+    private static Properties readProjectProperties(Path propertiesPath)
+            throws MojoExecutionException {
+        Properties properties = new Properties();
+        if (Files.exists(propertiesPath)) {
+            try (InputStream stream = Files.newInputStream(propertiesPath)) {
+                properties.load(stream);
+            } catch (IOException e) {
+                throw new MojoExecutionException(
+                        "Unable to read XMvn project properties " + propertiesPath, e);
+            }
+        }
+        return properties;
+    }
+
+    private static String dependencyKey(
+            String groupId, String artifactId, String extension, String classifier) {
+        return groupId + ":" + artifactId + ":" + extension + ":" + classifier;
+    }
+
+    /**
+     * Parses a list of {@code groupId:artifactId:extension[:classifier]:version} coordinates
+     * separated by {@code ;}, where the version may be empty.
+     */
+    static List<Dependency> parseArtifactList(String value) {
+        List<Dependency> dependencies = new ArrayList<>();
+        if (value == null) {
+            return dependencies;
+        }
+        for (String item : value.split(";")) {
+            String[] tokens = item.split(":", -1);
+            if (tokens.length != 4 && tokens.length != 5) {
+                continue;
+            }
+            Dependency dependency = new Dependency();
+            dependency.setGroupId(tokens[0]);
+            dependency.setArtifactId(tokens[1]);
+            dependency.setExtension(tokens[2]);
+            dependency.setClassifier(tokens.length == 5 ? tokens[3] : "");
+            String version = tokens[tokens.length - 1];
+            dependency.setRequestedVersion(
+                    version.isEmpty()
+                            ? org.fedoraproject.xmvn.artifact.Artifact.DEFAULT_VERSION
+                            : version);
+            dependencies.add(dependency);
+        }
+        return dependencies;
+    }
+
+    /**
+     * Records artifacts bundled into the artifact, drops dependencies on them and adds dependencies
+     * that were only reachable through them.
+     *
+     * @param artifact artifact metadata with dependencies from the model
+     * @param bundled value of {@code bundledArtifacts} project property, may be {@code null}
+     * @param promoted value of {@code promotedArtifacts} project property, may be {@code null}
+     */
+    static void applyBundledArtifacts(ArtifactMetadata artifact, String bundled, String promoted) {
+        if (bundled == null) {
+            return;
+        }
+        if (!"pom".equals(artifact.getExtension())) {
+            artifact.getProperties().setProperty("bundledArtifacts", bundled);
+        }
+
+        Set<String> bundledKeys = new LinkedHashSet<>();
+        for (Dependency dependency : parseArtifactList(bundled)) {
+            bundledKeys.add(
+                    dependencyKey(
+                            dependency.getGroupId(),
+                            dependency.getArtifactId(),
+                            dependency.getExtension(),
+                            dependency.getClassifier()));
+        }
+
+        // Bundled dependencies are not needed at runtime
+        Set<String> dependencyKeys = new LinkedHashSet<>();
+        for (Dependency dependency : new ArrayList<>(artifact.getDependencies())) {
+            String key =
+                    dependencyKey(
+                            dependency.getGroupId(),
+                            dependency.getArtifactId(),
+                            dependency.getExtension(),
+                            dependency.getClassifier());
+            if (bundledKeys.contains(key)) {
+                artifact.removeDependency(dependency);
+            } else {
+                dependencyKeys.add(key);
+            }
+        }
+
+        // Dependencies of bundled artifacts that are not bundled themselves
+        for (Dependency dependency : parseArtifactList(promoted)) {
+            String key =
+                    dependencyKey(
+                            dependency.getGroupId(),
+                            dependency.getArtifactId(),
+                            dependency.getExtension(),
+                            dependency.getClassifier());
+            if (dependencyKeys.add(key)) {
+                artifact.addDependency(dependency);
+            }
+        }
+    }
+
     private void addArtifactToPlan(
             PackageMetadata plan,
             ProducedArtifact mavenArtifact,
             Path artifactPath,
             String type,
-            Model model)
+            Project project,
+            Properties projectProperties)
             throws MojoExecutionException {
 
         ArtifactMetadata artifact = new ArtifactMetadata();
@@ -138,7 +248,7 @@ public class InstallMojo extends AbstractMojo {
         artifact.setPath(artifactPath.toString());
         artifact.getProperties().put("type", type);
 
-        for (var mavenDependency : model.getDependencies()) {
+        for (var mavenDependency : project.getModel().getDependencies()) {
             DependencyCoordinates coords = dependencyCoordsFactory.create(session, mavenDependency);
             String scope = mavenDependency.getScope();
             logger.debug("Processing dependency {} with scope {}", coords, scope);
@@ -168,6 +278,22 @@ public class InstallMojo extends AbstractMojo {
             }
         }
 
+        // An attached shaded artifact has its own key, the main artifact and
+        // its POM share the key of the main artifact
+        String keyPrefix =
+                project.getGroupId()
+                        + "/"
+                        + project.getArtifactId()
+                        + "/"
+                        + project.getVersion()
+                        + "/";
+        String classifier = artifact.getClassifier();
+        String suffix = classifier == null || classifier.isEmpty() ? "" : "." + classifier;
+        applyBundledArtifacts(
+                artifact,
+                projectProperties.getProperty(keyPrefix + "bundledArtifacts" + suffix),
+                projectProperties.getProperty(keyPrefix + "promotedArtifacts" + suffix));
+
         plan.addArtifact(artifact);
     }
 
@@ -180,6 +306,9 @@ public class InstallMojo extends AbstractMojo {
 
         Path storageDir = Path.of(".xmvn").resolve("install-repo");
         InstallationPlanStorage storage = new InstallationPlanStorage(storageDir);
+
+        Properties projectProperties =
+                readProjectProperties(Path.of(".xmvn").resolve("properties"));
 
         for (Project project : session.getProjects()) {
 
@@ -206,7 +335,7 @@ public class InstallMojo extends AbstractMojo {
 
                 Path persistentPath = storage.persistArtifact(path);
 
-                addArtifactToPlan(plan, artifact, persistentPath, type, project.getModel());
+                addArtifactToPlan(plan, artifact, persistentPath, type, project, projectProperties);
             }
         }
 
