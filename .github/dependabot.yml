@@ -24,3 +24,15 @@ updates:
     directory: "/"
     schedule:
       interval: "daily"
+  # Dependabot reads its configuration from the default branch only, so
+  # updates of the maintenance branch of XMvn 4 are configured here too.
+  - package-ecosystem: "maven"
+    directory: "xmvn-parent"
+    target-branch: "v4"
+    schedule:
+      interval: "daily"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "v4"
+    schedule:
+      interval: "daily"
