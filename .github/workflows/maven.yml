@@ -17,9 +17,9 @@
 name: Maven Build
 on:
   push:
-    branches: [ master ]
+    branches: [ v4 ]
   pull_request:
-    branches: [ master ]
+    branches: [ v4 ]
   workflow_dispatch:
 jobs:
   build:
