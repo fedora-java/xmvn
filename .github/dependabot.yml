@@ -31,6 +31,10 @@ updates:
     target-branch: "v4"
     schedule:
       interval: "daily"
+    ignore:
+      # Modules of XMvn itself, their version is the version of the project,
+      # which stays at 4.x on this branch
+      - dependency-name: "org.fedoraproject.xmvn:*"
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "v4"
