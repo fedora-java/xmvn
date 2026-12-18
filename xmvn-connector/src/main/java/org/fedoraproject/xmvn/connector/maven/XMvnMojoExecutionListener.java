@@ -15,6 +15,7 @@
  */
 package org.fedoraproject.xmvn.connector.maven;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -25,9 +26,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 
 import javax.inject.Inject;
 import javax.inject.Named;
@@ -86,6 +93,10 @@ public class XMvnMojoExecutionListener
                                                                 "tycho-compiler-plugin", //
                                                                 "compile" );
 
+    private static final MojoGoal MAVEN_SHADE = new MojoGoal( "org.apache.maven.plugins", //
+                                                              "maven-shade-plugin", //
+                                                              "shade" );
+
     private static final MojoGoal XMVN_BUILDDEP = new MojoGoal( "org.fedoraproject.xmvn", //
                                                                 "xmvn-mojo", //
                                                                 "builddep" );
@@ -142,7 +153,7 @@ public class XMvnMojoExecutionListener
 
     private final List<String[]> resolutions = new ArrayList<>();
 
-    private static String getBeanProperty( Object bean, String... getterNames )
+    private static Object getBeanObject( Object bean, String... getterNames )
     {
         try
         {
@@ -157,7 +168,7 @@ public class XMvnMojoExecutionListener
                         Object value = getter.invoke( bean );
                         if ( value != null )
                         {
-                            return value.toString();
+                            return value;
                         }
                     }
                     catch ( NoSuchMethodException e )
@@ -171,6 +182,295 @@ public class XMvnMojoExecutionListener
         {
             throw new RuntimeException( "Failed to get bean property", e );
         }
+    }
+
+    private static String getBeanProperty( Object bean, String... getterNames )
+    {
+        Object value = getBeanObject( bean, getterNames );
+        return value != null ? value.toString() : null;
+    }
+
+    private static Object getBeanField( Object bean, String... fieldNames )
+    {
+        try
+        {
+            for ( String fieldName : fieldNames )
+            {
+                for ( Class<?> clazz = bean.getClass(); clazz != null; clazz = clazz.getSuperclass() )
+                {
+                    try
+                    {
+                        Field field = clazz.getDeclaredField( fieldName );
+                        field.setAccessible( true );
+                        return field.get( bean );
+                    }
+                    catch ( NoSuchFieldException e )
+                    {
+                    }
+                }
+            }
+            return null;
+        }
+        catch ( ReflectiveOperationException e )
+        {
+            throw new RuntimeException( "Failed to get bean field", e );
+        }
+    }
+
+    private static boolean matches( String value, String pattern )
+    {
+        StringBuilder regex = new StringBuilder();
+        for ( int i = 0; i < pattern.length(); i++ )
+        {
+            char c = pattern.charAt( i );
+            if ( c == '*' )
+            {
+                regex.append( ".*" );
+            }
+            else if ( c == '?' )
+            {
+                regex.append( '.' );
+            }
+            else
+            {
+                if ( "\\.[]{}()+-^$|".indexOf( c ) >= 0 )
+                {
+                    regex.append( '\\' );
+                }
+                regex.append( c );
+            }
+        }
+        return value.matches( regex.toString() );
+    }
+
+    private static boolean matchesPattern( String groupId, String artifactId, String type, String classifier,
+                                           String pattern )
+    {
+        String[] tokens = pattern.split( ":", -1 );
+        String patternGroupId = tokens.length > 0 ? tokens[0] : "";
+        String patternArtifactId = tokens.length > 1 ? tokens[1] : "*";
+        String patternType = tokens.length > 3 ? tokens[2] : "*";
+        String patternClassifier =
+            tokens.length > 3 ? tokens[3] : ( tokens.length > 2 ? tokens[2] : "*" );
+
+        return matches( groupId, patternGroupId ) && matches( artifactId, patternArtifactId )
+            && matches( type, patternType ) && matches( classifier, patternClassifier );
+    }
+
+    private static boolean isSelected( org.apache.maven.artifact.Artifact artifact, Set<String> includes,
+                                       Set<String> excludes, String groupPrefix )
+    {
+        String groupId = artifact.getGroupId();
+        String artifactId = artifact.getArtifactId();
+        String type = artifact.getType() != null ? artifact.getType() : "";
+        String classifier = artifact.getClassifier() != null ? artifact.getClassifier() : "";
+
+        boolean hasIncludes = !includes.isEmpty() || ( groupPrefix != null && !groupPrefix.isEmpty() );
+        boolean included = !hasIncludes;
+
+        for ( String pattern : includes )
+        {
+            if ( matchesPattern( groupId, artifactId, type, classifier, pattern ) )
+            {
+                included = true;
+                break;
+            }
+        }
+        if ( !included && groupPrefix != null && !groupPrefix.isEmpty() && matches( groupId, groupPrefix + "*" ) )
+        {
+            included = true;
+        }
+
+        if ( !included )
+        {
+            return false;
+        }
+
+        for ( String pattern : excludes )
+        {
+            if ( matchesPattern( groupId, artifactId, type, classifier, pattern ) )
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Returns the version of the artifact as it was built, or {@code null} if it can not be determined.
+     * <p>
+     * The version of a resolved Maven artifact is the version requested by the POM, which XMvn may satisfy with an
+     * artifact of a different version, so it is only trusted for reactor artifacts.
+     */
+    private static String resolveVersion( org.apache.maven.artifact.Artifact artifact, Set<String> reactorIds )
+    {
+        File file = artifact.getFile();
+        if ( file != null && file.isFile() )
+        {
+            String path = "META-INF/maven/" + artifact.getGroupId() + "/" + artifact.getArtifactId()
+                + "/pom.properties";
+            try ( JarFile jar = new JarFile( file ) )
+            {
+                JarEntry entry = jar.getJarEntry( path );
+                if ( entry != null )
+                {
+                    Properties properties = new Properties();
+                    try ( InputStream stream = jar.getInputStream( entry ) )
+                    {
+                        properties.load( stream );
+                    }
+                    String version = properties.getProperty( "version" );
+                    if ( version != null && !version.isEmpty() )
+                    {
+                        return version;
+                    }
+                }
+            }
+            catch ( IOException e )
+            {
+            }
+        }
+        if ( reactorIds.contains( artifact.getGroupId() + ":" + artifact.getArtifactId() + ":"
+            + artifact.getVersion() ) )
+        {
+            return artifact.getVersion();
+        }
+        return null;
+    }
+
+    /**
+     * Returns coordinates in the form {@code groupId:artifactId:extension[:classifier]:version}, or
+     * {@code groupId:artifactId:extension:classifier:} (with empty version) if the version is {@code null}.
+     */
+    private static String toCoordinates( org.apache.maven.artifact.Artifact artifact, String version )
+    {
+        String extension = artifact.getType();
+        String classifier = artifact.getClassifier();
+        if ( artifact.getArtifactHandler() != null )
+        {
+            extension = artifact.getArtifactHandler().getExtension();
+            if ( classifier == null || classifier.isEmpty() )
+            {
+                classifier = artifact.getArtifactHandler().getClassifier();
+            }
+        }
+        if ( classifier == null )
+        {
+            classifier = "";
+        }
+        if ( version == null )
+        {
+            return artifact.getGroupId() + ":" + artifact.getArtifactId() + ":" + extension + ":" + classifier + ":";
+        }
+        return new org.fedoraproject.xmvn.artifact.DefaultArtifact( artifact.getGroupId(), artifact.getArtifactId(),
+                                                                    extension, classifier, version ).toString();
+    }
+
+    /**
+     * Artifacts shaded into a project artifact.
+     */
+    static final class ShadedArtifacts
+    {
+        /** Coordinates of the bundled artifacts. */
+        final Set<String> bundled = new LinkedHashSet<>();
+
+        /**
+         * Coordinates of runtime artifacts that were only reachable through bundled dependencies, but are not bundled
+         * themselves, so they have to become direct dependencies.
+         */
+        final Set<String> promoted = new LinkedHashSet<>();
+    }
+
+    private static ShadedArtifacts getShadedArtifacts( Object mojo, MavenProject project, Set<String> reactorIds )
+    {
+        ShadedArtifacts result = new ShadedArtifacts();
+
+        // Nothing replaces the project artifact if shading is skipped or the
+        // shaded JAR goes to a separate outputFile
+        if ( Boolean.TRUE.equals( getBeanField( mojo, "skip" ) ) || getBeanField( mojo, "outputFile" ) != null )
+        {
+            return result;
+        }
+
+        Set<String> includes = new LinkedHashSet<>();
+        Set<String> excludes = new LinkedHashSet<>();
+        Object artifactSet = getBeanField( mojo, "artifactSet" );
+        if ( artifactSet != null )
+        {
+            Object value = getBeanObject( artifactSet, "getIncludes" );
+            if ( value instanceof Collection<?> )
+            {
+                for ( Object item : (Collection<?>) value )
+                {
+                    includes.add( String.valueOf( item ) );
+                }
+            }
+            value = getBeanObject( artifactSet, "getExcludes" );
+            if ( value instanceof Collection<?> )
+            {
+                for ( Object item : (Collection<?>) value )
+                {
+                    excludes.add( String.valueOf( item ) );
+                }
+            }
+        }
+
+        String groupPrefix = (String) getBeanField( mojo, "shadedGroupFilter" );
+
+        Set<String> bundledIds = new HashSet<>();
+        List<org.apache.maven.artifact.Artifact> notBundled = new ArrayList<>();
+        for ( org.apache.maven.artifact.Artifact artifact : project.getArtifacts() )
+        {
+            if ( !"pom".equals( artifact.getType() ) && isSelected( artifact, includes, excludes, groupPrefix ) )
+            {
+                result.bundled.add( toCoordinates( artifact, resolveVersion( artifact, reactorIds ) ) );
+                bundledIds.add( artifact.getId() );
+            }
+            else
+            {
+                notBundled.add( artifact );
+            }
+        }
+
+        // The dependency trail starts with the project, followed by its direct
+        // dependency. Direct dependencies stay in the model, so only transitive
+        // dependencies whose whole path is bundled lose their requirement.
+        for ( org.apache.maven.artifact.Artifact artifact : notBundled )
+        {
+            String scope = artifact.getScope();
+            if ( scope != null && !"compile".equals( scope ) && !"runtime".equals( scope ) )
+            {
+                continue;
+            }
+            List<String> trail = artifact.getDependencyTrail();
+            if ( trail == null || trail.size() < 3 )
+            {
+                continue;
+            }
+            if ( bundledIds.containsAll( trail.subList( 1, trail.size() - 1 ) ) )
+            {
+                result.promoted.add( toCoordinates( artifact, artifact.getVersion() ) );
+            }
+        }
+
+        Object extraArtifacts = getBeanField( mojo, "extraArtifacts" );
+        if ( extraArtifacts instanceof Collection<?> )
+        {
+            for ( Object item : (Collection<?>) extraArtifacts )
+            {
+                try
+                {
+                    result.bundled.add( new org.fedoraproject.xmvn.artifact.DefaultArtifact( String.valueOf( item ) )
+                                            .toString() );
+                }
+                catch ( IllegalArgumentException e )
+                {
+                }
+            }
+        }
+
+        return result;
     }
 
     private static void trySetBeanProperty( Object bean, String fieldName, Object value )
@@ -224,7 +524,12 @@ public class XMvnMojoExecutionListener
         }
     }
 
-    private void setProjectProperty( MavenProject project, String key, String value )
+    /*
+     * Synchronized because this singleton is shared by all modules of the reactor, which may be built by parallel
+     * threads (mvn -T). Each call reads, updates and rewrites the whole properties file, so concurrent calls could
+     * lose each other's updates.
+     */
+    private synchronized void setProjectProperty( MavenProject project, String key, String value )
     {
         Properties properties = new Properties();
 
@@ -246,7 +551,28 @@ public class XMvnMojoExecutionListener
             }
 
             String projectKey = project.getGroupId() + "/" + project.getArtifactId() + "/" + project.getVersion();
-            properties.setProperty( projectKey + "/" + key, value );
+            String propertyKey = projectKey + "/" + key;
+            boolean isList = key.startsWith( "bundledArtifacts" ) || key.startsWith( "promotedArtifacts" );
+            if ( isList && properties.containsKey( propertyKey ) )
+            {
+                Set<String> merged = new LinkedHashSet<>();
+                for ( String item : properties.getProperty( propertyKey ).split( ";" ) )
+                {
+                    if ( !item.isEmpty() )
+                    {
+                        merged.add( item );
+                    }
+                }
+                for ( String item : value.split( ";" ) )
+                {
+                    if ( !item.isEmpty() )
+                    {
+                        merged.add( item );
+                    }
+                }
+                value = String.join( ";", merged );
+            }
+            properties.setProperty( propertyKey, value );
 
             try ( OutputStream stream = Files.newOutputStream( propertiesFile ) )
             {
@@ -257,6 +583,21 @@ public class XMvnMojoExecutionListener
         {
             throw new RuntimeException( "Failed to set project property", e );
         }
+    }
+
+    private Set<String> getReactorIds()
+    {
+        Set<String> ids = new HashSet<>();
+        if ( legacySupport != null && legacySupport.getSession() != null
+            && legacySupport.getSession().getProjects() != null )
+        {
+            for ( MavenProject reactorProject : legacySupport.getSession().getProjects() )
+            {
+                ids.add( reactorProject.getGroupId() + ":" + reactorProject.getArtifactId() + ":"
+                    + reactorProject.getVersion() );
+            }
+        }
+        return ids;
     }
 
     void afterMojoExecution( Object mojo, MojoExecution execution, MavenProject project )
@@ -275,6 +616,25 @@ public class XMvnMojoExecutionListener
             if ( target != null )
             {
                 setProjectProperty( project, "compilerTarget", target );
+            }
+        }
+        else if ( MAVEN_SHADE.equals( execution ) )
+        {
+            ShadedArtifacts shaded = getShadedArtifacts( mojo, project, getReactorIds() );
+            if ( !shaded.bundled.isEmpty() )
+            {
+                String classifier = "";
+                if ( Boolean.TRUE.equals( getBeanField( mojo, "shadedArtifactAttached" ) ) )
+                {
+                    Object shadedClassifierName = getBeanField( mojo, "shadedClassifierName" );
+                    classifier = shadedClassifierName != null ? shadedClassifierName.toString() : "shaded";
+                }
+                String suffix = classifier.isEmpty() ? "" : "." + classifier;
+                setProjectProperty( project, "bundledArtifacts" + suffix, String.join( ";", shaded.bundled ) );
+                if ( !shaded.promoted.isEmpty() )
+                {
+                    setProjectProperty( project, "promotedArtifacts" + suffix, String.join( ";", shaded.promoted ) );
+                }
             }
         }
     }
