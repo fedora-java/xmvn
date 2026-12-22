@@ -79,7 +79,7 @@
 
     <asmVersion>9.11.1</asmVersion>
     <jcommanderVersion>1.82</jcommanderVersion>
-    <mavenResolverVersion>1.9.22</mavenResolverVersion>
+    <mavenResolverVersion>2.0.27</mavenResolverVersion>
     <mavenVersion>3.9.9</mavenVersion>
     <pluginToolsVersion>3.16.0</pluginToolsVersion>
     <slf4jVersion>2.0.20</slf4jVersion>
