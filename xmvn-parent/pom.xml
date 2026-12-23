@@ -101,7 +101,7 @@
     <resourcesPluginVersion>3.5.0</resourcesPluginVersion>
     <sisuVersion>1.1.2</sisuVersion>
     <sitePluginVersion>3.22.0</sitePluginVersion>
-    <sourcePluginVersion>3.4.0</sourcePluginVersion>
+    <sourcePluginVersion>3.5.0</sourcePluginVersion>
     <spotlessVersion>2.43.0</spotlessVersion>
     <surefireVersion>3.7.0</surefireVersion>
     <xmlunitVersion>2.14.0</xmlunitVersion>
